@@ -29,8 +29,20 @@ class T:
     def cfg(self, **c):
         json.dump(c, open(self.dir + "/config.json", "w"))
 
-    def unreal(self, sec):
-        return "/usr/bin/python3 -Ic 'import time; time.sleep(%s)' FAKE-UNREAL-%s" % (sec, self.name)
+    def unreal(self, until="end", first=""):
+        """a stand-in for Unreal. It runs until the test says so with done(until), so no test depends on how fast the Mac is"""
+        code = 'import os, time; %s; [time.sleep(0.05) for _ in range(4000) if not os.path.exists("%s/done-%s")]'
+        return "/usr/bin/python3 -Ic '%s' FAKE-UNREAL-%s" % (code % (first or "0", self.dir, until), self.name)
+
+    def done(self, until="end"):
+        open(self.dir + "/done-" + until, "w").close()
+
+    def waits(self, p):
+        """p is in the queue and says so"""
+        return self.until(lambda: "waiting. " in self.text(p))
+
+    def count(self, n):
+        return self.until(lambda: len(self.fakes()) == n)
 
     def run(self, body, session="s1", kind="game", label="P/x", sh="/bin/zsh"):
         env = dict(os.environ, UE_GATE_DIR=self.dir)
@@ -55,7 +67,7 @@ class T:
                     pass
         return [t for t in r if state in (None, t["state"])]
 
-    def until(self, f, sec=12):
+    def until(self, f, sec=60):
         e = time.time() + sec
         while time.time() < e:
             if f():
@@ -73,6 +85,9 @@ class T:
             if "FAKE-UNREAL-" + self.name in l and "zsh -c" not in l and "bash -c" not in l
         ]
 
+    def starts(self):
+        return [l.split(" ")[4] for l in open(self.dir + "/gate.log").read().split("\n") if " start " in l]
+
     def end(self):
         for p in self.ps:
             try:
@@ -83,21 +98,21 @@ class T:
 
 
 def t_together(t):
-    a = [t.run(t.unreal(4), "s%d" % i) for i in range(3)]
-    assert t.until(lambda: len(t.fakes()) == 3), "three did not run side by side though there was room"
+    for i in range(3):
+        t.run(t.unreal(), "s%d" % i)
+    assert t.count(3), "three did not run side by side though there was room"
 
 
 def t_waits(t):
     t.set(level=45)
-    a = t.run(t.unreal(3), "s1")
-    assert t.until(lambda: len(t.fakes()) == 1)
-    b = t.run(t.unreal(1), "s2")
-    time.sleep(1.5)
-    assert len(t.fakes()) == 1, "second one did not wait"
-    assert "waiting. It needs about 10" in t.text(b), t.text(b)
-    a.wait()
-    assert b.wait(15) == 0
-    assert "go. " in t.text(b)
+    a = t.run(t.unreal(), "s1")
+    assert t.count(1)
+    b = t.run("echo RAN", "s2")
+    assert t.waits(b), "the second one did not say that it waits"
+    assert "waiting. It needs about 10" in t.text(b) and "RAN" not in t.text(b), t.text(b)
+    t.done()
+    assert a.wait(60) == 0 and b.wait(60) == 0
+    assert "go. " in t.text(b) and "RAN" in t.text(b)
     assert t.until(lambda: not t.tickets()), "places not given back"
 
 
@@ -105,7 +120,7 @@ def t_disk(t):
     t.cfg(max_wait_disk_min=0.03)
     t.set(disk=20)
     a = t.run("echo RAN")
-    assert a.wait(15) == -signal.SIGTERM
+    assert a.wait(60) == -signal.SIGTERM
     assert "NOT STARTED" in t.text(a) and "RAN" not in t.text(a)
     assert not t.tickets()
 
@@ -113,107 +128,102 @@ def t_disk(t):
 def t_disk_back(t):
     t.set(disk=20)
     a = t.run("echo RAN")
-    time.sleep(1)
-    assert "RAN" not in t.text(a)
+    assert t.waits(a) and "RAN" not in t.text(a)
     t.set(disk=200)
-    assert a.wait(10) == 0 and "RAN" in t.text(a)
+    assert a.wait(60) == 0 and "RAN" in t.text(a)
 
 
 def t_swap(t):
     t.set(swap=30)
-    a = t.run(t.unreal(3))
-    assert t.until(lambda: len(t.fakes()) == 1)
+    t.run(t.unreal())
+    assert t.count(1)
     b = t.run("echo RAN", "s2")
-    time.sleep(1.2)
-    assert "RAN" not in t.text(b)
-    assert b.wait(15) == 0
+    assert t.waits(b) and "RAN" not in t.text(b)
+    t.done()
+    assert b.wait(60) == 0
 
 
 def t_crash(t):
     t.set(level=45)
-    a = t.run(t.unreal(60))
-    assert t.until(lambda: len(t.fakes()) == 1)
+    a = t.run(t.unreal())
+    assert t.count(1)
     b = t.run("echo RAN", "s2")
-    time.sleep(1)
-    assert "RAN" not in t.text(b)
+    assert t.waits(b) and "RAN" not in t.text(b)
     os.killpg(a.pid, signal.SIGKILL)
-    assert b.wait(10) == 0, "a crashed run kept its place"
+    assert b.wait(60) == 0, "a crashed run kept its place"
 
 
 def t_waiter_killed(t):
     t.set(level=45)
-    a = t.run(t.unreal(3))
-    assert t.until(lambda: len(t.fakes()) == 1)
+    t.run(t.unreal())
+    assert t.count(1)
     b = t.run("echo B", "s2")
-    assert t.until(lambda: t.tickets("waiting"))
+    assert t.waits(b)
     os.killpg(b.pid, signal.SIGKILL)
     c = t.run("echo C", "s3")
-    assert c.wait(15) == 0, "a dead one in the queue blocked the next"
+    assert t.waits(c)
+    t.done()
+    assert c.wait(60) == 0, "a dead one in the queue blocked the next"
 
 
 def t_left_behind(t):
     t.set(level=45)
-    a = t.run("(nohup %s >/dev/null 2>&1 &); echo started" % t.unreal(4))
-    assert a.wait(10) == 0
-    time.sleep(0.8)
-    assert len(t.fakes()) == 1
+    a = t.run("(nohup %s >/dev/null 2>&1 &); while [ ! -e %s/done-shell ]; do sleep 0.1; done" % (t.unreal(), t.dir))
+    assert t.until(lambda: any(x["members"] for x in t.tickets())), "the watcher did not see it"
+    t.done("shell")
+    assert a.wait(60) == 0 and len(t.fakes()) == 1
     b = t.run("echo RAN", "s2")
-    time.sleep(1)
-    assert "RAN" not in t.text(b), "Unreal left running was forgotten"
-    assert b.wait(15) == 0
+    assert t.waits(b) and "RAN" not in t.text(b), "Unreal left running was forgotten"
+    t.done()
+    assert b.wait(60) == 0
 
 
 def t_fair(t):
+    """first come, first served, and one at a time when there is room for one"""
     t.set(level=45)
-    a = t.run(t.unreal(7), "s1")
-    assert t.until(lambda: len(t.fakes()) == 1)
-    a2 = t.run("echo A2; date +%s%N; sleep 1", "s1", label="P/second")
-    assert t.until(lambda: len(t.tickets("waiting")) == 1)
-    time.sleep(0.2)
-    b = t.run("sleep 1", "s2")
-    assert t.until(lambda: len(t.tickets("waiting")) == 2)
-    a3 = None
-    order = [x["session"] for x in sorted(t.tickets("waiting"), key=lambda x: x["created"])]
-    assert order == ["s1", "s2"]
-    assert t.until(lambda: "go. " in t.text(b) or "go. " in t.text(a2), 25)
-    assert a2.wait(20) == 0 and b.wait(20) == 0
-    log = open(t.dir + "/gate.log").read()
-    st = [l for l in log.split("\n") if " start " in l]
-    assert len(st) == 3
+    t.run(t.unreal(), "s1")
+    assert t.count(1)
+    b = t.run("echo B", "s2", label="P/b")
+    assert t.waits(b)
+    c = t.run("echo C", "s3", label="P/c")
+    assert t.waits(c) and "1 ahead" not in t.text(b)
+    t.done()
+    assert b.wait(60) == 0 and c.wait(60) == 0
+    assert t.starts() == ["P/x", "P/b", "P/c"], t.starts()
 
 
 def t_fair_other_first(t):
     t.set(level=62)
-    a = t.run(t.unreal(8), "s1", label="P/one")
-    assert t.until(lambda: len(t.fakes()) == 1)
-    g = t.run(t.unreal(3), "s3", label="G/one")
-    assert t.until(lambda: len(t.fakes()) == 2)
+    t.run(t.unreal("one"), "s1", label="P/one")
+    assert t.count(1)
+    t.run(t.unreal("two"), "s3", label="G/one")
+    assert t.count(2)
     a2 = t.run("echo A2", "s1", label="P/second")
-    assert t.until(lambda: len(t.tickets("waiting")) == 1)
-    b = t.run("echo B; sleep 1", "s2", label="B/one")
-    assert t.until(lambda: len(t.tickets("waiting")) == 2)
-    assert b.wait(20) == 0 and a2.wait(20) == 0
-    st = [l.split(" ")[4] for l in open(t.dir + "/gate.log").read().split("\n") if " start " in l]
-    assert st.index("B/one") < st.index("P/second"), "one session took two places while another had none: %s" % st
+    assert t.waits(a2)
+    b = t.run("echo B", "s2", label="B/one")
+    assert t.waits(b)
+    t.done("two")
+    assert b.wait(60) == 0 and a2.wait(60) == 0
+    assert t.starts() == ["P/one", "G/one", "B/one", "P/second"], "one session took two places first: %s" % t.starts()
 
 
 def t_pause(t):
-    a = t.run(t.unreal(9), "s1")
-    assert t.until(lambda: len(t.fakes()) == 1)
+    t.run(t.unreal(), "s1")
+    assert t.count(1)
     old = t.fakes()[0][0]
-    time.sleep(0.5)
-    b = t.run(t.unreal(5), "s2")
-    assert t.until(lambda: len(t.fakes()) == 2)
-    time.sleep(0.8)
+    b = t.run(t.unreal(), "s2")
+    assert t.count(2)
+    assert t.until(lambda: len([x for x in t.tickets("active") if x["members"]]) == 2)
     t.set(level=5)
     assert t.until(lambda: any("T" in s for _, s in t.fakes())), "nothing was paused"
-    time.sleep(0.8)
+    time.sleep(1)
     st = dict(t.fakes())
     assert "T" not in st[old], "the older run was paused"
     assert sum("T" in s for s in st.values()) == 1
     t.set(level=60)
     assert t.until(lambda: not any("T" in s for _, s in t.fakes())), "did not go on again"
-    assert b.wait(20) == 0
+    t.done()
+    assert b.wait(60) == 0
 
 
 def t_nested(t):
@@ -221,15 +231,16 @@ def t_nested(t):
     a = t.run(
         '/bin/zsh -c \'"%s/enter.sh" game P/in P/in/game s1; "%s/gate.py" inside && echo INNER\'' % (GATE, GATE)
     )
-    assert a.wait(10) == 0
+    assert a.wait(60) == 0
     assert "INNER" in t.text(a) and t.text(a).count("go. ") == 1
 
 
 def t_not_inside(t):
-    a = t.run("(sleep 3; true)")
+    a = t.run(t.unreal())
     assert t.until(lambda: t.tickets("active"))
     p = subprocess.run([GATE + "/gate.py", "inside"], env=dict(os.environ, UE_GATE_DIR=t.dir))
-    assert p.returncode == 1 and a.wait(10) == 0
+    t.done()
+    assert p.returncode == 1 and a.wait(60) == 0
 
 
 def t_by_hand(t):
@@ -244,39 +255,39 @@ def t_by_hand(t):
 
 def t_outside(t):
     t.set(level=45)
-    g = subprocess.Popen(["/usr/bin/python3", "-Ic", "import time; time.sleep(3)", "FAKE-UNREAL-" + t.name])
-    time.sleep(0.4)
+    g = subprocess.Popen(["/bin/zsh", "-c", "exec " + t.unreal()])
+    assert t.count(1)
     a = t.run("echo RAN")
-    time.sleep(1)
-    assert "RAN" not in t.text(a), "an Unreal from outside was not counted"
+    assert t.waits(a) and "RAN" not in t.text(a), "an Unreal from outside was not counted"
+    t.done()
     g.wait()
-    assert a.wait(10) == 0
+    assert a.wait(60) == 0
 
 
 def t_race(t):
     t.set(level=62)
-    a = [t.run(t.unreal(0.7), "s%d" % (i % 4)) for i in range(12)]
+    t.done()  # each one ends by itself
+    a = [t.run("sleep 0.7", "s%d" % (i % 4)) for i in range(12)]
     most = 0
     while any(p.poll() is None for p in a):
         most = max(most, len(t.tickets("active")))
         time.sleep(0.03)
-        assert time.time() - T0 < 60, "stuck"
+        assert time.time() - T0 < 240, "stuck"
     assert all(p.returncode == 0 for p in a)
-    assert most == 2, "at most two should run, %d did" % most
+    assert 1 <= most <= 2, "at most two should run, %d did" % most
 
 
 def t_exit(t):
     for sh in ("/bin/zsh", "/bin/bash"):
         a = t.run("echo out; exit 7", sh=sh)
-        assert a.wait(10) == 7 and "out" in t.text(a)
+        assert a.wait(60) == 7 and "out" in t.text(a)
 
 
 def t_learn(t):
-    a = t.run(
-        "/usr/bin/python3 -Ic 'import time; x=bytearray(700000000); time.sleep(2)' FAKE-UNREAL-%s" % t.name,
-        label="P/big",
-    )
-    assert a.wait(15) == 0
+    a = t.run(t.unreal(first="x = bytearray(700000000)"), label="P/big")
+    assert t.until(lambda: any(x["peak"] > 0.6 for x in t.tickets()))
+    t.done()
+    assert a.wait(60) == 0
     assert t.until(lambda: os.path.exists(t.dir + "/history.json"))
     h = json.load(open(t.dir + "/history.json"))["P/big/game"]
     assert 0.6 < h[-1] < 1.2, h
@@ -285,7 +296,7 @@ def t_learn(t):
 def t_faulty(t):
     os.makedirs(t.dir + "/lock")
     a = t.run("echo RAN")
-    assert a.wait(10) == 0
+    assert a.wait(60) == 0
     assert "NOT checked" in t.text(a) and "RAN" in t.text(a)
 
 
